@@ -1,0 +1,46 @@
+name: Update Vietnam Road Tiles
+
+on:
+  schedule:
+    - cron: '0 2 1 * *' # 1st of every month at 02:00 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install pyosmium
+        run: pip install --no-cache-dir osmium
+
+      - name: Download Geofabrik Vietnam PBF & build 1°×1° HMR1 packs
+        run: |
+          VER=$(date -u +%Y-%m-%d)
+          python tools/build_vietnam_tiles.py \
+            --download \
+            --out road_tiles \
+            --pack-dir tile_packs \
+            --base-url "https://github.com/${{ github.repository }}/releases/download/tiles-latest/" \
+            --version "$VER"
+          echo "TILE_VER=$VER" >> "$GITHUB_ENV"
+
+      - name: Publish tiles-latest release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view tiles-latest >/dev/null 2>&1; then
+            gh release upload tiles-latest tile_packs/*.tar tile_packs/manifest.json --clobber
+            gh release edit tiles-latest --title "Vietnam Road Tiles ($TILE_VER)" --notes "Automated monthly OSM build ($TILE_VER). © OpenStreetMap contributors (ODbL)."
+          else
+            gh release create tiles-latest tile_packs/*.tar tile_packs/manifest.json \
+              --title "Vietnam Road Tiles ($TILE_VER)" \
+              --notes "Automated monthly OSM build ($TILE_VER). © OpenStreetMap contributors (ODbL)."
+          fi
