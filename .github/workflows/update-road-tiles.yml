@@ -21,26 +21,26 @@ jobs:
       - name: Install pyosmium
         run: pip install --no-cache-dir osmium
 
-      - name: Download Geofabrik Vietnam PBF & build 1°×1° HMR1 packs
+      - name: Download Geofabrik Vietnam PBF & build 1°×1° HMR2 packs
         run: |
           VER=$(date -u +%Y-%m-%d)
           python tools/build_vietnam_tiles.py \
             --download \
             --out road_tiles \
             --pack-dir tile_packs \
-            --base-url "https://github.com/${{ github.repository }}/releases/download/tiles-latest/" \
+            --base-url "https://github.com/${{ github.repository }}/releases/download/tiles-v2/" \
             --version "$VER"
           echo "TILE_VER=$VER" >> "$GITHUB_ENV"
 
-      - name: Publish tiles-latest release
+      - name: Publish tiles-v2 release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          if gh release view tiles-latest >/dev/null 2>&1; then
-            gh release upload tiles-latest tile_packs/*.tar tile_packs/manifest.json --clobber
-            gh release edit tiles-latest --title "Vietnam Road Tiles ($TILE_VER)" --notes "Automated monthly OSM build ($TILE_VER). © OpenStreetMap contributors (ODbL)."
+          if gh release view tiles-v2 >/dev/null 2>&1; then
+            gh release upload tiles-v2 tile_packs/*.tar tile_packs/manifest.json --clobber
+            gh release edit tiles-v2 --title "Vietnam Road Tiles ($TILE_VER)" --notes "Automated monthly OSM build ($TILE_VER). © OpenStreetMap contributors (ODbL)."
           else
-            gh release create tiles-latest tile_packs/*.tar tile_packs/manifest.json \
+            gh release create tiles-v2 tile_packs/*.tar tile_packs/manifest.json \
               --title "Vietnam Road Tiles ($TILE_VER)" \
               --notes "Automated monthly OSM build ($TILE_VER). © OpenStreetMap contributors (ODbL)."
           fi

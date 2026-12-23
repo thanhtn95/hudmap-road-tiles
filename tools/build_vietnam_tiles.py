@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Build compact 0.1° x 0.1° HMR1 binary road tiles (.hroad.gz) for HudMapWearOS.
+Build compact 0.1° x 0.1° HMR2 binary road tiles (.hroad.gz) for HudMapWearOS.
 
 Supports:
   1. Full Vietnam from Geofabrik PBF (requires `pip install osmium`):
@@ -29,11 +29,16 @@ import tarfile
 import unicodedata
 import urllib.request
 
-MAGIC = 0x484D5231  # "HMR1"
+MAGIC = 0x484D5232  # "HMR2"
 TILE_DEG = 0.1
 FLAG_ROUNDABOUT = 1
+OP_TWO_WAY = 2  # the reverse edge follows
+OP_FROM_PREV = 4  # starts where the previous edge ended
+OP_FROM_NEW = 8  # starts at the next unseen node
+OP_TO_NEW = 16  # ends at the next unseen node
+OP_SAME_NAME = 32
 GEOFABRIK_VN_URL = "https://download.geofabrik.de/asia/vietnam-latest.osm.pbf"
-DEFAULT_BASE_URL = "https://github.com/thanhtn95/hudmap-road-tiles/releases/download/tiles-latest/"
+DEFAULT_BASE_URL = "https://github.com/thanhtn95/hudmap-road-tiles/releases/download/tiles-v2/"  # tiles-latest stays HMR1 for older app builds
 TILE_FILE_RE = re.compile(r"^t_(-?\d+)_(-?\d+)\.hroad(?:\.gz)?$")
 
 DRIVEABLE_HIGHWAYS = {
@@ -46,6 +51,7 @@ DRIVEABLE_HIGHWAYS = {
 }
 
 PREFIX_RE = re.compile(r"^(pho|duong|ngo|ngach|dai lo|cau)\s+")
+ALLEY_MID_RE = re.compile(r"^(\d+[a-z0-9/-]*)\s+(pho|duong|dai lo)\s+")
 WS_RE = re.compile(r"\s+")
 
 
@@ -55,7 +61,8 @@ def norm_name(s: str) -> str:
     s = unicodedata.normalize("NFD", s.lower().replace("đ", "d"))
     s = "".join(c for c in s if not unicodedata.combining(c))
     s = WS_RE.sub(" ", s.strip())
-    return PREFIX_RE.sub("", s).strip()
+    s = PREFIX_RE.sub("", s).strip()
+    return ALLEY_MID_RE.sub(r"\1 ", s).strip()
 
 
 def tile_idx(deg: float) -> int:
@@ -68,6 +75,87 @@ def write_java_utf(buf: bytearray, s: str) -> None:
         b = b[:65535]
     buf.extend(struct.pack(">H", len(b)))
     buf.extend(b)
+
+
+def write_varint(buf: bytearray, v: int) -> None:
+    while v > 127:
+        buf.append(v & 127 | 128)
+        v >>= 7
+    buf.append(v)
+
+
+def write_coords(buf: bytearray, values: list[int]) -> None:
+    """Differences from a guess that the road continues half a step in the same direction (zigzag varints)."""
+    prev = step = 0
+    for v in values:
+        d = v - (prev + (step >> 1))
+        write_varint(buf, d << 1 if d >= 0 else (-d << 1) - 1)
+        step = v - prev
+        prev = v
+
+
+def encode_tile(raw_edges) -> bytes:
+    """Encode directed edges (latA, lonA, latB, lonB, name, flags) as HMR2; layout in HmrTileFormat.kt.
+
+    Lossless: node, name and edge order all survive. Similar values are stored together because gzip
+    then shrinks them about 4x better than the older HMR1 layout.
+    """
+    names: dict[str, int] = {}
+    nodes: dict[tuple[int, int], int] = {}
+    edges = []
+    for a_lat, a_lon, b_lat, b_lon, name, flags in raw_edges:
+        n_idx = -1
+        if name and (name in names or len(names) < 32767):
+            n_idx = names.setdefault(name, len(names))
+        u = nodes.setdefault((a_lat, a_lon), len(nodes))
+        v = nodes.setdefault((b_lat, b_lon), len(nodes))
+        edges.append((u, v, n_idx, flags))
+
+    ops, name_col, refs = bytearray(), bytearray(), bytearray()
+    next_node, prev_v, prev_name = 0, -1, -1
+    i = 0
+    while i < len(edges):
+        u, v, n_idx, flags = edges[i]
+        op = flags & FLAG_ROUNDABOUT
+        if i + 1 < len(edges) and edges[i + 1] == (v, u, n_idx, flags):
+            op |= OP_TWO_WAY
+            i += 1
+        if u == prev_v:
+            op |= OP_FROM_PREV
+        elif u == next_node:
+            op |= OP_FROM_NEW
+            next_node += 1
+        else:
+            write_varint(refs, next_node - u)
+        if v == next_node:
+            op |= OP_TO_NEW
+            next_node += 1
+        else:
+            write_varint(refs, next_node - v)
+        if n_idx == prev_name:
+            op |= OP_SAME_NAME
+        else:
+            write_varint(name_col, n_idx + 1)
+        ops.append(op)
+        prev_v, prev_name = v, n_idx
+        i += 1
+
+    buf = bytearray(struct.pack(">Ii", MAGIC, len(names)))
+    for n in names:
+        write_java_utf(buf, n)
+    buf.extend(struct.pack(">i", len(nodes)))
+    write_coords(buf, [lat for lat, _ in nodes])
+    write_coords(buf, [lon for _, lon in nodes])
+    buf.extend(struct.pack(">ii", len(edges), len(ops)))
+    buf.extend(ops)
+    buf.extend(name_col)
+    buf.extend(refs)
+    return bytes(buf)
+
+
+def gzip_tile(buf: bytes) -> bytes:
+    # mtime=0 makes gzip output deterministic so unchanged tiles keep the same pack SHA-256.
+    return gzip.compress(buf, compresslevel=9, mtime=0)
 
 
 class TileAccumulator:
@@ -112,62 +200,11 @@ class TileAccumulator:
         os.makedirs(out_dir, exist_ok=True)
         total_bytes = 0
         for (lat_i, lon_i), raw_edges in self.tiles.items():
-            name_to_idx = {}
-            names = []
-            node_to_idx = {}
-            nodes = []
-            edges = []
-
-            for a_lat, a_lon, b_lat, b_lon, name, flags in raw_edges:
-                if name:
-                    n_idx = name_to_idx.get(name)
-                    if n_idx is None:
-                        if len(names) < 32767:
-                            n_idx = len(names)
-                            name_to_idx[name] = n_idx
-                            names.append(name)
-                        else:
-                            n_idx = -1
-                else:
-                    n_idx = -1
-
-                ka = (a_lat, a_lon)
-                u = node_to_idx.get(ka)
-                if u is None:
-                    u = len(nodes)
-                    node_to_idx[ka] = u
-                    nodes.append(ka)
-
-                kb = (b_lat, b_lon)
-                v = node_to_idx.get(kb)
-                if v is None:
-                    v = len(nodes)
-                    node_to_idx[kb] = v
-                    nodes.append(kb)
-
-                edges.append((u, v, n_idx, flags))
-
-            buf = bytearray()
-            buf.extend(struct.pack(">Ii", MAGIC, len(names)))
-            for n in names:
-                write_java_utf(buf, n)
-            buf.extend(struct.pack(">i", len(nodes)))
-            for lat_e6, lon_e6 in nodes:
-                buf.extend(struct.pack(">ii", lat_e6, lon_e6))
-            buf.extend(struct.pack(">i", len(edges)))
-            for u, v, n_idx, flags in edges:
-                buf.extend(struct.pack(">iihb", u, v, n_idx, flags))
-
+            buf = encode_tile(raw_edges)
             ext = ".hroad.gz" if compress else ".hroad"
             path = os.path.join(out_dir, f"t_{lat_i}_{lon_i}{ext}")
-            if compress:
-                # mtime=0 makes gzip output deterministic so unchanged tiles keep the same pack SHA-256.
-                with open(path, "wb") as raw_f:
-                    with gzip.GzipFile(filename="", mode="wb", fileobj=raw_f, compresslevel=6, mtime=0) as f:
-                        f.write(buf)
-            else:
-                with open(path, "wb") as f:
-                    f.write(buf)
+            with open(path, "wb") as f:
+                f.write(gzip_tile(buf) if compress else buf)
             total_bytes += os.path.getsize(path)
 
         return len(self.tiles), total_bytes
@@ -290,7 +327,7 @@ def ingest_pbf(pbf_path: str, acc: TileAccumulator) -> None:
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser(description="Build HMR1 offline road tiles for HudMapWearOS.")
+    ap = argparse.ArgumentParser(description="Build HMR2 offline road tiles for HudMapWearOS.")
     ap.add_argument("--pbf", help="Input OSM .pbf file (e.g. vietnam-latest.osm.pbf)")
     ap.add_argument("--download", action="store_true", help="Download Geofabrik vietnam-latest.osm.pbf")
     ap.add_argument("--overpass", help="Input Overpass `out body geom` roads.json file")
