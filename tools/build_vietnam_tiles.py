@@ -49,24 +49,34 @@ DRIVEABLE_HIGHWAYS = {
     "tertiary", "tertiary_link",
     "unclassified", "residential", "living_street", "service", "road",
 }
+EXCLUDED_SERVICE = {"parking_aisle", "driveway", "drive-through", "emergency_access"}
 
-PREFIX_RE = re.compile(r"^(pho|duong|ngo|ngach|dai lo|cau)\s+")
-ALLEY_MID_RE = re.compile(r"^(\d+[a-z0-9/-]*)\s+(pho|duong|dai lo)\s+")
+PAREN_RE = re.compile(r"\([^)]*\)")
+PUNCT_PREFIX_RE = re.compile(r"^(d|p)\.\s*")
+PREFIX_RE = re.compile(r"^(pho|duong|ngo|ngach|hem|dai lo|xa lo|cau)\s+")
+ALLEY_MID_RE = re.compile(r"^(\d+[a-z0-9/-]*)\s+(pho|duong|dai lo|hem)\s+")
 WS_RE = re.compile(r"\s+")
 
 
 def norm_name(s: str) -> str:
+    """Mirrors Kotlin StreetNameNormalizer.normalize() idempotently."""
     if not s:
         return ""
     s = unicodedata.normalize("NFD", s.lower().replace("đ", "d"))
     s = "".join(c for c in s if not unicodedata.combining(c))
+    s = PAREN_RE.sub(" ", s)
     s = WS_RE.sub(" ", s.strip())
-    s = PREFIX_RE.sub("", s).strip()
-    return ALLEY_MID_RE.sub(r"\1 ", s).strip()
+    s = PUNCT_PREFIX_RE.sub("", s).strip()
+    while True:
+        no_prefix = PREFIX_RE.sub("", s).strip()
+        nxt = ALLEY_MID_RE.sub(r"\1 ", no_prefix).strip()
+        if nxt == s:
+            return s
+        s = nxt
 
 
 def tile_idx(deg: float) -> int:
-    return math.floor(deg / TILE_DEG)
+    return math.floor(deg * 10.0)
 
 
 def write_java_utf(buf: bytearray, s: str) -> None:
@@ -97,19 +107,31 @@ def write_coords(buf: bytearray, values: list[int]) -> None:
 def encode_tile(raw_edges) -> bytes:
     """Encode directed edges (latA, lonA, latB, lonB, name, flags) as HMR2; layout in HmrTileFormat.kt.
 
-    Lossless: node, name and edge order all survive. Similar values are stored together because gzip
-    then shrinks them about 4x better than the older HMR1 layout.
+    Deduplicates directed edges while preferring named / roundabout variants so duplicate OSM ways
+    don't bloat tiles or shadow street names on the watch.
     """
     names: dict[str, int] = {}
     nodes: dict[tuple[int, int], int] = {}
-    edges = []
+    edges: list[tuple[int, int, int, int]] = []
+    edge_pos: dict[tuple[int, int], int] = {}
     for a_lat, a_lon, b_lat, b_lon, name, flags in raw_edges:
         n_idx = -1
         if name and (name in names or len(names) < 32767):
             n_idx = names.setdefault(name, len(names))
         u = nodes.setdefault((a_lat, a_lon), len(nodes))
         v = nodes.setdefault((b_lat, b_lon), len(nodes))
-        edges.append((u, v, n_idx, flags))
+        if u == v:
+            continue
+        key = (u, v)
+        existing_i = edge_pos.get(key)
+        if existing_i is not None:
+            _, _, prev_n, prev_f = edges[existing_i]
+            merged_n = prev_n if prev_n >= 0 else n_idx
+            merged_f = prev_f | flags
+            edges[existing_i] = (u, v, merged_n, merged_f)
+        else:
+            edge_pos[key] = len(edges)
+            edges.append((u, v, n_idx, flags))
 
     ops, name_col, refs = bytearray(), bytearray(), bytearray()
     next_node, prev_v, prev_name = 0, -1, -1
@@ -168,9 +190,16 @@ class TileAccumulator:
         hw = tags.get("highway", "")
         if hw not in DRIVEABLE_HIGHWAYS:
             return
+        if hw == "service" and tags.get("service", "") in EXCLUDED_SERVICE:
+            return
+        if tags.get("access", "") in ("no", "private"):
+            return
+        if tags.get("area", "") == "yes":
+            return
         if len(coords) < 2:
             return
-        name = norm_name(tags.get("name", ""))
+        raw_name = tags.get("name", "") or tags.get("ref", "")
+        name = norm_name(raw_name)
         rb = tags.get("junction") in ("roundabout", "circular")
         default_ow = "yes" if (rb or hw.startswith("motorway")) else "no"
         ow = tags.get("oneway:motorcycle") or tags.get("oneway") or default_ow
@@ -312,6 +341,10 @@ def ingest_pbf(pbf_path: str, acc: TileAccumulator) -> None:
             tags = {
                 "highway": hw,
                 "name": w.tags.get("name", ""),
+                "ref": w.tags.get("ref", ""),
+                "service": w.tags.get("service", ""),
+                "access": w.tags.get("access", ""),
+                "area": w.tags.get("area", ""),
                 "junction": w.tags.get("junction", ""),
                 "oneway": w.tags.get("oneway", ""),
                 "oneway:motorcycle": w.tags.get("oneway:motorcycle", ""),
@@ -344,8 +377,14 @@ def main() -> None:
         if args.download:
             pbf_path = pbf_path or "vietnam-latest.osm.pbf"
             if not os.path.exists(pbf_path):
+                tmp_path = pbf_path + ".part"
                 print(f"Downloading {GEOFABRIK_VN_URL} -> {pbf_path} ...")
-                urllib.request.urlretrieve(GEOFABRIK_VN_URL, pbf_path)
+                try:
+                    urllib.request.urlretrieve(GEOFABRIK_VN_URL, tmp_path)
+                    os.replace(tmp_path, pbf_path)
+                finally:
+                    if os.path.exists(tmp_path):
+                        os.remove(tmp_path)
 
         if not pbf_path and not args.overpass:
             ap.error("Specify --download, --pbf <file>, --overpass <roads.json>, or --pack-only")
